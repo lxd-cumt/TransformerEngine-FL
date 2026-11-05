@@ -35,6 +35,20 @@ frameworks = get_frameworks()
 current_file_path = Path(__file__).parent.resolve()
 
 
+def plugin_skip_cuda_build() -> bool:
+    """Whether to build without CUDA/native extensions for a plugin backend.
+
+    Gated on NVTE_PLUGIN so a stock Transformer Engine build is untouched:
+    without a plugin to supply operator implementations, a build with no
+    extensions would produce an unusable install. NVTE_PLUGIN_SKIP_CUDA=1 then opts
+    in explicitly. Mirrors ``transformer_engine.common.plugin.skip_cuda``,
+    duplicated here because setup.py runs before the package is importable.
+    """
+    if not os.environ.get("NVTE_PLUGIN"):
+        return False
+    return bool(int(os.getenv("NVTE_PLUGIN_SKIP_CUDA", "0")))
+
+
 from setuptools.command.build_ext import build_ext as BuildExtension
 
 os.environ["NVTE_PROJECT_BUILDING"] = "1"
@@ -46,7 +60,10 @@ elif "jax" in frameworks:
 
 
 CMakeBuildExtension = get_build_ext(BuildExtension)
-archs = cuda_archs()
+# cuda_archs() shells out to nvcc, which is absent on hardware that builds
+# plugin-only. The value is only consumed when building extensions, so leave it
+# empty in that case rather than failing at import.
+archs = "" if plugin_skip_cuda_build() else cuda_archs()
 
 
 class TimedBdist(bdist_wheel):
@@ -402,6 +419,20 @@ if __name__ == "__main__":
             "pytorch": [f"transformer_engine_torch=={__version__}"],
             "jax": [f"transformer_engine_jax=={__version__}"],
         }
+    elif plugin_skip_cuda_build():
+        # Plugin-only build for hardware without the CUDA toolchain: ship the
+        # Python packages and compile nothing. The plugin named by NVTE_PLUGIN
+        # supplies the operator implementations at runtime. Requires both
+        # NVTE_PLUGIN and NVTE_PLUGIN_SKIP_CUDA=1, so a stock build is unaffected.
+        print("=" * 72)
+        print(f"NVTE_PLUGIN={os.getenv('NVTE_PLUGIN')} with NVTE_PLUGIN_SKIP_CUDA=1:")
+        print("building without CUDA/native extensions (plugin-only mode)")
+        print("=" * 72)
+        install_requires, test_requires = setup_requirements()
+        ext_modules = []
+        package_data = {"": ["VERSION.txt"]}
+        include_package_data = True
+        extras_require = {"test": test_requires}
     else:
         install_requires, test_requires = setup_requirements()
         ext_modules = [setup_common_extension()]

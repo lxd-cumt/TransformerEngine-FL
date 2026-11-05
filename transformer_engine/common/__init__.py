@@ -17,7 +17,8 @@ import sys
 import sysconfig
 import logging
 from typing import Optional, Tuple
-import warnings
+
+from transformer_engine.common import plugin
 
 # Minimum cuDNN version supported by Transformer Engine, as (major, minor, patch).
 # Keep in sync with kMinCudnnVersion in transformer_engine/common/cudnn_min_version.h.
@@ -176,6 +177,13 @@ def load_framework_extension(framework: str) -> None:
     and check verify correctness if installed via PyPI.
     """
 
+    # A plugin backend may run on hardware for which this extension was never
+    # compiled; the plugin supplies the operators instead. Inert without
+    # NVTE_PLUGIN.
+    if plugin.skip_native_extension(_get_shared_object_file, framework):
+        plugin.load_plugin_only(framework)
+        return
+
     # Supported frameworks.
     assert framework in ("jax", "torch"), f"Unsupported framework {framework}"
 
@@ -220,40 +228,9 @@ def load_framework_extension(framework: str) -> None:
     # Check if the cuDNN version is supported.
     check_cudnn_version(solib.get_cudnn_version())
 
-    # Plugin system: set NVTE_PLUGIN=<module_name> to let plugin stub take over
-    # transformer_engine_torch and register original pybind as _nv for CUDA backend.
-    # Only applies to the PyTorch extension — JAX has no plugin stub.
-    _nvte_plugin = os.environ.get("NVTE_PLUGIN")
-    if _nvte_plugin and framework == "torch":
-        _original_module = sys.modules.get(module_name)
-        try:
-            # Register _nv alias BEFORE importing the plugin, because the
-            # plugin module may import transformer_engine_torch_nv at top level.
-            sys.modules[module_name + "_nv"] = solib
-            _plugin = importlib.import_module(_nvte_plugin)
-            _plugin.load_plugins()
-            # Apply device patches last: they rewrite process-global state in
-            # place and cannot be rolled back, so load_plugins() runs first and
-            # must not depend on the patched state. Still ahead of the PyTorch
-            # submodules that capture torch.cuda entry points. The submodule is
-            # optional: a CUDA-like plugin may omit it, and a single-file plugin
-            # has no submodules to search.
-            if hasattr(_plugin, "__path__") and (
-                importlib.util.find_spec(f"{_nvte_plugin}.patches") is not None
-            ):
-                importlib.import_module(f"{_nvte_plugin}.patches").apply_patches()
-        except Exception as e:  # pylint: disable=broad-exception-caught
-            # Rollback to pre-plugin state if plugin failed to fully initialize
-            sys.modules.pop(module_name + "_nv", None)
-            if _original_module is not None:
-                sys.modules[module_name] = _original_module
-            else:
-                sys.modules.pop(module_name, None)
-            warnings.warn(
-                f"NVTE_PLUGIN={_nvte_plugin} but plugin loading failed: {e}",
-                RuntimeWarning,
-                stacklevel=2,
-            )
+    # Hand transformer_engine_torch to the plugin, keeping this solib reachable
+    # under the _nv alias. Inert without NVTE_PLUGIN.
+    plugin.load_alongside_native(framework, solib)
 
 
 def sanity_checks_for_pypi_installation() -> None:
@@ -495,7 +472,9 @@ def _load_core_library():
     return ctypes.CDLL(_get_shared_object_file("core"), mode=ctypes.RTLD_GLOBAL | os.RTLD_LAZY)
 
 
-if "NVTE_PROJECT_BUILDING" not in os.environ or bool(int(os.getenv("NVTE_RELEASE_BUILD", "0"))):
+if (
+    "NVTE_PROJECT_BUILDING" not in os.environ or bool(int(os.getenv("NVTE_RELEASE_BUILD", "0")))
+) and not plugin.skip_cuda(_get_shared_object_file):
     sanity_checks_for_pypi_installation()
 
     # `_load_cuda_library` is used for packages that must be loaded
